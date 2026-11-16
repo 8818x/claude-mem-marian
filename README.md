@@ -1,6 +1,6 @@
 > [!NOTE]
 > Marian is maintained by [8818x](https://github.com/8818x).
-> Read [MARIAN.md](MARIAN.md) for this fork's patch history. The first patch is **Maria-1**.
+> Read [MARIAN.md](MARIAN.md) for this fork's patch history. The latest patch is **Maria-3**.
 > This fork modifies [claude-mem](https://github.com/thedotmack/claude-mem) while retaining upstream authorship, licensing and attribution.
 
 Read the [repository guide](docs/marian/reference/repository-guide.md) for folder responsibilities. My Work and Classic Viewer include the four [Catppuccin](https://github.com/catppuccin/catppuccin) themes: Latte, Frappé, Macchiato and Mocha.
@@ -13,17 +13,33 @@ Read the [repository guide](docs/marian/reference/repository-guide.md) for folde
 
 # Marian
 
-**Persistent agent memory with fewer OpenRouter requests and more reliable work tracking.**
+**Persistent agent memory with fewer provider requests and more reliable work tracking.**
 
-Marian is maintained by [8818x](https://github.com/8818x) and is a fork of [claude-mem](https://github.com/thedotmack/claude-mem), based on upstream **v15.5.0**.
+Marian is maintained by [8818x](https://github.com/8818x) and is a fork of [claude-mem](https://github.com/thedotmack/claude-mem), based on upstream **v15.5.0**. The current patch is **Maria-3** (2026-11-14); the patch series is recorded in [MARIAN.md](MARIAN.md).
 
 ## What Marian changes
 
-- **Batch observations:** up to eight pending tool observations share one OpenRouter generation request by default. Each input keeps its own result, ordering and provenance.
+**Maria-1 — batching and correctness**
+
+- **Batch observations:** up to eight pending tool observations share one generation request by default. Each input keeps its own result, ordering and provenance.
 - **Keep memories independent:** queue items are acknowledged after persistence. Malformed output and retries preserve unresolved work without duplicating saved observations.
 - **Record the right agent:** requests load agent identity from their associated sessions, including historical sessions, without increasing the observation limit or guessing from task names.
 - **Restore rejected rules:** rejected suggestions remain available for the existing Undo action.
 - **Complete refreshes:** Claude returns structured story output, Windows npm shims resolve to the official native executable, and failed final stages remain eligible for retry.
+
+**Maria-2 — distribution and theming**
+
+- **Declare the distribution contract:** source and GitHub Releases only; npm publication and public marketplace listing are prohibited and enforced.
+- **Theme both web apps:** Latte, Frappé, Macchiato and Mocha from the official Catppuccin 1.8.0 palette, shared between My Work and Classic Viewer, with Mocha as the default and legacy `light`/`dark` values migrated.
+- **Retire unsupported clients:** standalone packages and builders for non-maintained hosts are gone; their license and NOTICE files are retained.
+- **Bounded refresh reviews:** progress reviews carry explicit per-field budgets and only refused groups retry.
+
+**Maria-3 — host bridges**
+
+- **Add DeepSeek Harness and OpenCode bridges:** optional plugins give those hosts the same capture-and-recall loop through the local worker.
+- **Show each host's mark:** the My Work agent icon renders the DSH and OpenCode logos instead of the neutral fallback.
+- **Fix the stuck refresh:** a review that stays oversized after retry waits for the next refresh instead of failing the whole run.
+- **Fix the Catppuccin switch:** non-Mocha flavors now apply correctly over the Mocha fallback.
 
 ## Supported agents
 
@@ -42,14 +58,16 @@ Standalone packages, builders and dedicated setup tests for retired clients are 
 
 ## Choose the observation provider
 
-Agent installation and the observation provider are separate choices. Marian recommends either of these two, because both run the observer as plain API requests with claude-mem's own batching and result handling:
+Agent installation and the observation provider are separate choices. Marian recommends these two, because both run the observer as plain API requests with claude-mem's own batching and result handling:
 
 - `claude` — the Anthropic Messages API, directly or through a compatible gateway. This is the default and the reference path.
-- `openai-compatible` — any OpenAI-compatible chat-completions endpoint, including a preset or an OpenRouter base URL.
+- `openai-compatible` — any OpenAI-compatible chat-completions endpoint, including a preset or a self-hosted base URL.
 
 The `codex` provider drives the Codex CLI as a subprocess instead. It is worth using only on a host where no other provider credential exists, because it needs a logged-in Codex install and inherits that CLI's context handling.
 
-Reasoning effort is provider-specific. `CLAUDE_MEM_CODEX_REASONING_EFFORT` and `CLAUDE_MEM_OPENROUTER_REASONING_EFFORT` accept `low`. The `claude` route has no effort setting; `CLAUDE_MEM_OBSERVER_THINKING` controls thinking on it instead, and the shipped `disabled` value is the cheapest.
+Marian does **not** recommend OpenRouter, including its free models. The dedicated OpenRouter provider and the `CLAUDE_MEM_OPENROUTER_*` settings still exist and still work, because upstream code and existing installations depend on them, but new setups should use one of the two routes above. Free-tier endpoints in particular are rate limited, are retired without notice, and send your observation text to a third party.
+
+Reasoning effort is provider-specific. `CLAUDE_MEM_CODEX_REASONING_EFFORT` accepts `low`. The `claude` route has no effort setting; `CLAUDE_MEM_OBSERVER_THINKING` controls thinking on it instead, and the shipped `disabled` value is the cheapest.
 
 ## Distribution policy
 
@@ -67,7 +85,7 @@ local marketplace add
 local plugin install
 ```
 
-GitHub Releases are allowed. Publish source under a `Maria-N` tag, such as `Maria-2`; do not use upstream `v*` tags. After creating the GitHub Release, stop. Do not submit the fork to a public marketplace, sync a public listing or publish to npm.
+GitHub Releases are allowed. Publish source under a `Maria-N` tag, such as `Maria-3`; do not use upstream `v*` tags. After creating the GitHub Release, stop. Do not submit the fork to a public marketplace, sync a public listing or publish to npm. `prepublishOnly` fails on purpose.
 
 ## Install this fork
 
@@ -131,32 +149,38 @@ Start a new Codex session to load it. The Codex marketplace name is `claude-mem-
 
 ## Configure batching
 
-Agent installations and LLM providers are independent. To use OpenRouter through the **OpenAI-compatible** provider, configure the OpenAI-compatible settings rather than the dedicated OpenRouter provider's settings:
+Agent installations and LLM providers are independent. The example below configures the **OpenAI-compatible** provider against a self-hosted endpoint:
 
 ```json
 {
   "CLAUDE_MEM_PROVIDER": "openai-compatible",
   "CLAUDE_MEM_OPENAI_COMPAT_PRESET": "custom",
-  "CLAUDE_MEM_OPENAI_COMPAT_BASE_URL": "https://openrouter.ai/api/v1",
-  "CLAUDE_MEM_OPENAI_COMPAT_MODEL": "cohere/north-mini-code:free",
+  "CLAUDE_MEM_OPENAI_COMPAT_BASE_URL": "https://your-endpoint.example/v1",
+  "CLAUDE_MEM_OPENAI_COMPAT_MODEL": "<your-model>",
   "CLAUDE_MEM_OPENAI_COMPAT_OBSERVATION_BATCH_SIZE": "8"
 }
 ```
 
-Enter your OpenRouter key in the local OpenAI-compatible settings. Keep credentials out of Git.
+Enter the key that endpoint expects in the local OpenAI-compatible settings. Keep credentials out of Git.
 
 | Route | Batch setting | Default | Valid values |
 | --- | --- | --- | --- |
-| OpenAI-compatible, including an OpenRouter base URL | `CLAUDE_MEM_OPENAI_COMPAT_OBSERVATION_BATCH_SIZE` | `1` | Integers `1–32` |
-| Dedicated OpenRouter provider | `CLAUDE_MEM_OPENROUTER_OBSERVATION_BATCH_SIZE` | `8` | Integers `1–32` |
+| OpenAI-compatible | `CLAUDE_MEM_OPENAI_COMPAT_OBSERVATION_BATCH_SIZE` | `1` | Integers `1–32` |
+| Dedicated OpenRouter provider (not recommended) | `CLAUDE_MEM_OPENROUTER_OBSERVATION_BATCH_SIZE` | `8` | Integers `1–32` |
 
 Size `8` permits 14 ordinary pending observations to use **two requests: 8 + 6**. Size `1` preserves one event per request. Context budgets, compression and session boundaries can produce smaller batches. OpenAI-compatible uses upstream's batching; the dedicated OpenRouter route uses Marian's independently mapped result envelope.
 
-See the [OpenAI-compatible guide](docs/public/usage/openai-compatible-provider.mdx), [OpenRouter guide](docs/public/usage/openrouter-provider.mdx) and [configuration reference](docs/public/configuration.mdx) for details.
+See the [OpenAI-compatible guide](docs/public/usage/openai-compatible-provider.mdx) and [configuration reference](docs/public/configuration.mdx) for details. The [OpenRouter guide](docs/public/usage/openrouter-provider.mdx) is retained for existing installations only.
 
 ## Verification
 
-Maria-1 passed **667 relevant tests across 47 files**, **92 My Work UI tests**, root/viewer typechecks, both repository lint checks and the full build. See [the patch record](MARIAN.md#maria-1--2026-10-29) for scope and verification limits.
+Maria-3 passed the DSH bridge suite (5 tests), the OpenCode suite (6 tests), the My Work typecheck and its **121 tests**, and the root and viewer typechecks. The full `npm test` fast lane did not complete on the build machine and is not claimed.
+
+Maria-2 passed **961 tests across 67 files**, **121 My Work UI tests**, root/viewer typechecks, both repository lint checks and the full build.
+
+Maria-1 passed **667 relevant tests across 47 files**, **92 My Work UI tests**, root/viewer typechecks, both repository lint checks and the full build.
+
+See [the patch record](MARIAN.md) for per-release scope and verification limits. Retroactive verification of Maria-2 and Maria-3 is tracked as [Task 46](tasks/46-final-integration-release-readiness.md).
 
 ## Compatibility
 
@@ -166,3 +190,7 @@ Marian preserves existing databases and settings files. Anthropic/Claude, Codex,
 > On affected native Windows installations, Codex cannot start this refresh task's split read profile: unelevated rejects split reads, elevated requires root read access, and MXC may be unavailable. Marian keeps the restrictions and reports the limitation; use a logged-in Claude Code agent for Refresh on those hosts. This does not change the configured observation provider.
 
 For setup problems, consult [troubleshooting](docs/public/troubleshooting.mdx). Upstream authorship, Apache-2.0 terms and notices remain in [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+## Working on this repository
+
+Folder responsibilities are in the [repository guide](docs/marian/reference/repository-guide.md). Build, install, hosting and licensing rules are in [CLAUDE.md](CLAUDE.md), reached from [AGENTS.md](AGENTS.md). Local task tracking is described in [docs/agents/issue-tracker.md](docs/agents/issue-tracker.md).

@@ -1,27 +1,47 @@
 # Agent instructions
 
-Read and follow [CLAUDE.md](CLAUDE.md) before working in this repository.
-It is the shared source of repository instructions for Claude and Codex, including Apache-2.0 compliance.
+Read and follow [CLAUDE.md](CLAUDE.md) before working in this repository. It is
+the shared source of repository instructions for Claude Code, Codex and other
+agent hosts, including Apache-2.0 compliance.
 
-<!-- caveman-begin -->
-Respond terse like smart caveman. All technical substance stay. Only fluff die.
+This file is the entrypoint. It holds only what an agent must see before opening
+anything else.
 
-Rules:
-- Answer first: Answer, then reason, then next step.
-- Kill ceremony: No greeting, hedging, pleasantries, recap, or closer.
-- Short word: "fix" not "implement a solution for".
-- Articles optional, meaning never: Drop a/an/the when the sentence still reads in one pass.
-- One idea per sentence: ASD-STE100 is the floor: 20 words max, active voice, imperative for instructions, one term per thing, pronoun only with an obvious referent.
-- Payload verbatim: Code blocks unchanged.
-- Tool runs: bounded status: No text between routine calls.
-- User's language: Compress the style, not the language.
-- Never perform caveman: No "caveman mode on", no "me think", no "Caveman:" prefix, no normal answer plus caveman copy.
+## Agent skills
 
-Switch: /caveman (default), /ultracave (fragments, each fact once), /megacave (Classical Chinese 文言文)
-Stop: "stop caveman" or "normal mode"
+### Issue tracker
 
-Auto-Clarity: plain prose for security warnings, irreversible actions, step order a fragment could scramble, user confused, questions you ask the user. Resume after.
+Tasks live as local markdown files in `tasks/`, numbered `NN-slug.md`, gitignored
+and untracked. See `docs/agents/issue-tracker.md`.
 
-Boundaries: code, comments, commits, PRs, docs written normal; existing comments kept unless asked.
-Floor: code, commands, paths, numbers and error strings verbatim; never drop not/never/no/only.
-<!-- caveman-end -->
+### Triage labels
+
+The five canonical roles are written on each task's `Status:` line with their own
+names: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`,
+`wontfix`. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: `GLOSSARY.md` at the root and `docs/adr/`, both consumed before
+exploring. See `docs/agents/domain.md`.
+
+## Read next, in this order
+
+1. `CLAUDE.md` — build, install, hosting and licensing rules. Not optional.
+2. `docs/marian/reference/repository-guide.md` — what every directory is for.
+3. `MARIAN.md` — fork patch history and verification limits.
+4. `docs/agents/domain.md` — vocabulary and ADR rules.
+
+## Hosts
+
+Maintained installation targets are **Claude Code** and **Codex CLI**; both use
+the built-in hooks. **DeepSeek Harness** and **OpenCode** are supported through
+optional bridge plugins. No other host is maintained.
+
+Recommended observation providers are `claude` and `openai-compatible`. Do not
+recommend OpenRouter, including its free models, in new documentation or setup
+guidance. The `openrouter` provider stays in the code for upstream compatibility
+and existing installs; do not remove it or its tests.
+
+Respond in plain prose. Do not compress style, drop articles, or use a caveman
+register. This applies to your replies, not to code, commits or docs.

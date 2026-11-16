@@ -1,8 +1,13 @@
 import { randomUUID } from 'node:crypto';
+import { spawn } from 'node:child_process';
 
 const PLATFORM_SOURCE = 'dsh';
 const DEFAULT_WORKER_URL = 'http://127.0.0.1:37777';
+const DEFAULT_WORKER_BIN = 'claude-mem';
+const WORKER_START_ARG = 'start';
 const TIMEOUT_MS = 2000;
+const BOOT_TIMEOUT_MS = 30000;
+const BOOT_POLL_MS = 500;
 
 export function textFromContent(content) {
   if (!Array.isArray(content)) return '';
@@ -46,6 +51,38 @@ function messageText(message) {
   return textFromContent(message?.content);
 }
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// The worker is a separate process DSH never starts. Probe the loopback port and,
+// only if nothing answers, run the CLI (which brings the worker up). Detached so the
+// worker outlives DSH; never fatal, since the bridge fails open anyway.
+export async function ensureWorker(base, bin = DEFAULT_WORKER_BIN, { timeoutMs = BOOT_TIMEOUT_MS } = {}) {
+  if (!base) return false;
+  const live = async () => {
+    try {
+      await request(base, '/api/health');
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  if (await live()) return true;
+
+  try {
+    // `start` is the CLI subcommand; with no argument the CLI prints usage and exits.
+    spawn(bin, [WORKER_START_ARG], { detached: true, stdio: 'ignore', shell: true }).unref();
+  } catch {
+    return false;
+  }
+
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await sleep(BOOT_POLL_MS);
+    if (await live()) return true;
+  }
+  return false;
+}
+
 export function apply(ctx, config = {}) {
   const workerUrl = localWorkerBase(config.workerUrl);
   const sessions = new Map();
@@ -56,6 +93,13 @@ export function apply(ctx, config = {}) {
     warned = true;
     ctx.logger?.warn?.('[claude-mem-marian] Local worker is unavailable; memory bridge skipped.');
   };
+
+  // Fire-and-forget: a missing worker must never block DSH startup.
+  ensureWorker(workerUrl, config.workerBin)
+    .then((ready) => {
+      if (!ready) warn();
+    })
+    .catch(warn);
 
   const enqueue = (state, task) => {
     state.pending = state.pending.then(task).catch(warn);

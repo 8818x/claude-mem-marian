@@ -1,6 +1,38 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { apply, localWorkerBase, textFromContent } from '../index.js';
+import { apply, localWorkerBase, textFromContent, ensureWorker } from '../index.js';
+
+test('does not spawn the worker when it already answers', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({ ok: true, status: 200, text: async () => '{"status":"ok"}' });
+  try {
+    const started = await ensureWorker('http://127.0.0.1:37777', 'definitely-not-a-real-binary');
+    assert.equal(started, true);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('reports failure when the worker never comes up', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => { throw new Error('ECONNREFUSED'); };
+  try {
+    const started = await ensureWorker('http://127.0.0.1:37777', 'definitely-not-a-real-binary', { timeoutMs: 700 });
+    assert.equal(started, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('never spawns for a rejected (non-loopback) url', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => assert.fail('must not probe a rejected url');
+  try {
+    assert.equal(await ensureWorker(localWorkerBase('http://example.com:37777')), false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
 
 test('captures only text blocks', () => {
   assert.equal(textFromContent([
@@ -65,6 +97,7 @@ test('injects memory and captures committed text only', async () => {
       return { ok: true, status: 200, text: async () => 'saved memory' };
     }
     const body = options.body ? JSON.parse(options.body) : undefined;
+    if (parsed.pathname === '/api/health') return { ok: true, status: 200, text: async () => '{"status":"ok"}' };
     calls.push({ path: parsed.pathname, body });
     if (parsed.pathname === '/api/sessions/summarize') resolveSummary();
     return { ok: true, status: 200, text: async () => '' };

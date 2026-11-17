@@ -8,6 +8,10 @@ const WORKER_START_ARG = 'start';
 const TIMEOUT_MS = 2000;
 const BOOT_TIMEOUT_MS = 30000;
 const BOOT_POLL_MS = 500;
+const STOP_TIMEOUT_MS = 2000;
+const PORT_CHECK_TIMEOUT_MS = 2000;
+const PORT_PROBE_TIMEOUT_MS = 250;
+const PORT_CHECK_POLL_MS = 150;
 
 export function textFromContent(content) {
   if (!Array.isArray(content)) return '';
@@ -29,9 +33,9 @@ export function localWorkerBase(value) {
   return url.origin;
 }
 
-async function request(base, path, { method = 'GET', body } = {}) {
+async function request(base, path, { method = 'GET', body, timeoutMs = TIMEOUT_MS } = {}) {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch(new URL(path, base), {
       method,
@@ -53,40 +57,139 @@ function messageText(message) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-// The worker is a separate process DSH never starts. Probe the loopback port and,
-// only if nothing answers, run the CLI (which brings the worker up). Detached so the
-// worker outlives DSH; never fatal, since the bridge fails open anyway.
-export async function ensureWorker(base, bin = DEFAULT_WORKER_BIN, { timeoutMs = BOOT_TIMEOUT_MS } = {}) {
-  if (!base) return false;
-  const live = async () => {
-    try {
-      await request(base, '/api/health');
-      return true;
-    } catch {
-      return false;
-    }
-  };
-  if (await live()) return true;
-
+const live = async (base, timeoutMs) => {
   try {
-    // `start` is the CLI subcommand; with no argument the CLI prints usage and exits.
-    spawn(bin, [WORKER_START_ARG], { detached: true, stdio: 'ignore', shell: true }).unref();
+    await request(base, '/api/health', timeoutMs === undefined ? {} : { timeoutMs });
+    return true;
   } catch {
     return false;
   }
+};
 
+function childIsAlive(child) {
+  return Boolean(child && Number.isInteger(child.pid) && child.exitCode == null && child.signalCode == null);
+}
+
+// The CLI can exit after daemonizing the worker, so the spawned pid may be gone.
+// Fall back to the pid actually listening on the worker port.
+function listeningPid(base, spawnFn) {
+  let port;
+  try { port = new URL(base).port; } catch { return Promise.resolve(null); }
+  if (!port || process.platform !== 'win32') return Promise.resolve(null);
+  return new Promise((resolve) => {
+    let output = '';
+    let proc;
+    try {
+      proc = spawnFn('netstat', ['-ano', '-p', 'TCP'], { stdio: ['ignore', 'pipe', 'ignore'] });
+    } catch {
+      return resolve(null);
+    }
+    const timer = setTimeout(() => { proc.kill?.(); resolve(null); }, TIMEOUT_MS);
+    proc.stdout?.on('data', (chunk) => { output += chunk.toString(); });
+    proc.once('error', () => { clearTimeout(timer); resolve(null); });
+    proc.once('close', () => {
+      clearTimeout(timer);
+      const row = output.split(/\r?\n/).map((line) => line.trim().split(/\s+/)).find(
+        (cols) => cols[0] === 'TCP' && cols[1]?.endsWith(`:${port}`) && cols[3] === 'LISTENING' && Number.isFinite(Number(cols[4])),
+      );
+      resolve(row ? Number(row[4]) : null);
+    });
+  });
+}
+
+async function waitForPortFree(base, timeoutMs = PORT_CHECK_TIMEOUT_MS) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    await sleep(BOOT_POLL_MS);
-    if (await live()) return true;
+    if (!(await live(base, PORT_PROBE_TIMEOUT_MS))) return true;
+    await sleep(PORT_CHECK_POLL_MS);
   }
   return false;
 }
 
+// The worker runs as a process tree. Kill the tree: stopping only the shell/parent
+// can leave children behind holding the loopback port.
+export async function stopWorkerProcess(child, {
+  base,
+  spawnFn = spawn,
+  killFn = (pid, signal) => process.kill(pid, signal),
+  listenerPidFn,
+  stopTimeoutMs = STOP_TIMEOUT_MS,
+  portCheckTimeoutMs = PORT_CHECK_TIMEOUT_MS,
+} = {}) {
+  const targets = new Set();
+  const childAlive = childIsAlive(child);
+  if (childAlive) targets.add(child.pid);
+  if (base) {
+    const portPid = await (listenerPidFn ?? ((url) => listeningPid(url, spawnFn)))(base);
+    if (portPid) targets.add(portPid);
+  }
+  if (targets.size === 0) {
+    // Nothing to kill. A still-answering port means the stop did not succeed.
+    return !base || !(await live(base, PORT_PROBE_TIMEOUT_MS));
+  }
+  for (const pid of targets) {
+    if (process.platform === 'win32') {
+      const killer = spawnFn('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' });
+      await Promise.race([
+        new Promise((resolve) => {
+          killer.once('error', resolve);
+          killer.once('close', resolve);
+        }),
+        sleep(stopTimeoutMs),
+      ]);
+    } else {
+      // detached: true makes the child a process-group leader on POSIX.
+      try { killFn(childAlive && child.pid === pid ? -pid : pid, 'SIGTERM'); } catch { /* already gone */ }
+    }
+  }
+  if (!base) return true;
+  return waitForPortFree(base, portCheckTimeoutMs);
+}
+
+// 'running' means the worker was already there, so DSH must not stop it.
+// 'started' means this call spawned it, so DSH owns it and must stop it on exit.
+export async function ensureWorkerDetailed(base, bin = DEFAULT_WORKER_BIN, {
+  timeoutMs = BOOT_TIMEOUT_MS,
+  spawnFn = spawn,
+  onSpawn,
+  isAborted,
+} = {}) {
+  if (!base) return { ready: false, status: 'failed', child: null };
+  if (await live(base)) return { ready: true, status: 'running', child: null };
+
+  let child;
+  try {
+    // `start` is the CLI subcommand; with no argument the CLI prints usage and exits.
+    // Detached so a DSH crash does not take the worker down; exit cleanup stops it.
+    child = spawnFn(bin, [WORKER_START_ARG], { detached: true, stdio: 'ignore', shell: true });
+    child?.unref?.();
+    onSpawn?.(child);
+  } catch {
+    return { ready: false, status: 'failed', child: null };
+  }
+
+  if (isAborted?.()) return { ready: false, status: 'aborted', child };
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await sleep(BOOT_POLL_MS);
+    if (isAborted?.()) return { ready: false, status: 'aborted', child };
+    if (await live(base)) return { ready: true, status: 'started', child };
+  }
+  return { ready: false, status: 'failed', child };
+}
+
+export async function ensureWorker(base, bin = DEFAULT_WORKER_BIN, options = {}) {
+  return (await ensureWorkerDetailed(base, bin, options)).ready;
+}
+
 export function apply(ctx, config = {}) {
   const workerUrl = localWorkerBase(config.workerUrl);
+  const spawnFn = config.spawnFn ?? spawn;
   const sessions = new Map();
   let warned = false;
+  let tornDown = false;
+  let ownedChild = null;
+  let stopStarted = false;
 
   const warn = () => {
     if (warned) return;
@@ -94,10 +197,42 @@ export function apply(ctx, config = {}) {
     ctx.logger?.warn?.('[claude-mem-marian] Local worker is unavailable; memory bridge skipped.');
   };
 
+  const stopWorker = config.stopWorkerFn ?? ((child) => stopWorkerProcess(child, {
+    base: workerUrl,
+    spawnFn,
+    killFn: config.killFn,
+    listenerPidFn: config.listenerPidFn,
+    stopTimeoutMs: config.stopTimeoutMs,
+    portCheckTimeoutMs: config.portCheckTimeoutMs,
+  }));
+
+  const stopOwnedWorker = async () => {
+    const child = ownedChild;
+    if (!child || stopStarted) return;
+    stopStarted = true;
+    try {
+      const portFree = await stopWorker(child);
+      if (portFree === false && workerUrl) {
+        ctx.logger?.warn?.('[claude-mem-marian] Worker still answering on the worker port after DSH exit.');
+      }
+    } catch {
+      // A failed stop must never break DSH shutdown.
+    }
+  };
+
   // Fire-and-forget: a missing worker must never block DSH startup.
-  ensureWorker(workerUrl, config.workerBin)
-    .then((ready) => {
-      if (!ready) warn();
+  ensureWorkerDetailed(workerUrl, config.workerBin, {
+    timeoutMs: config.bootTimeoutMs,
+    spawnFn,
+    isAborted: () => tornDown,
+    onSpawn: (child) => {
+      ownedChild = child;
+      // The boot poll can outlive teardown; stop a late spawn immediately.
+      if (tornDown) void stopOwnedWorker();
+    },
+  })
+    .then((result) => {
+      if (!result.ready && !tornDown) warn();
     })
     .catch(warn);
 
@@ -226,6 +361,7 @@ export function apply(ctx, config = {}) {
   const stopDisposed = ctx.on('agent/disposed', onDisposed);
 
   return () => {
+    tornDown = true;
     stopCreated?.();
     stopDisposed?.();
     for (const state of sessions.values()) {
@@ -233,5 +369,6 @@ export function apply(ctx, config = {}) {
       state.dispose?.();
     }
     sessions.clear();
+    void stopOwnedWorker();
   };
 }

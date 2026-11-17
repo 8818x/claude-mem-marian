@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { apply, localWorkerBase, textFromContent, ensureWorker } from '../index.js';
+import { apply, localWorkerBase, textFromContent, ensureWorker, ensureWorkerDetailed } from '../index.js';
 
 test('does not spawn the worker when it already answers', async () => {
   const originalFetch = globalThis.fetch;
@@ -59,7 +59,10 @@ test('allows loopback worker URLs only', () => {
 
 test('does not inject duplicate context on resume or compact', async () => {
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = async () => assert.fail('resume must not request context');
+  globalThis.fetch = async (url) => {
+    if (new URL(url).pathname === '/api/health') return { ok: true, status: 200, text: async () => '{}' };
+    assert.fail('resume must not request context');
+  };
 
   try {
     for (const source of ['resume', 'compact']) {
@@ -155,5 +158,208 @@ test('injects memory and captures committed text only', async () => {
     dispose();
   } finally {
     globalThis.fetch = originalFetch;
+  }
+});
+
+// Worker-exit cleanup tests. No real worker or process is started: spawn and the
+// stopper are injected, and only globalThis.fetch is swapped, as above.
+const nextTurn = () => new Promise((resolve) => setImmediate(resolve));
+const refused = async () => { throw new Error('ECONNREFUSED'); };
+const noHost = () => () => {};
+
+function fakeChild(pid = 4242) {
+  return {
+    pid,
+    exitCode: null,
+    signalCode: null,
+    unref() { this.unrefed = true; },
+    once(event, callback) { if (event === 'close') setImmediate(callback); },
+  };
+}
+
+function withFetch(handler) {
+  const original = globalThis.fetch;
+  globalThis.fetch = handler;
+  return () => { globalThis.fetch = original; };
+}
+
+test('teardown leaves an already-running worker alone', async () => {
+  const restore = withFetch(async () => ({ ok: true, status: 200, text: async () => 'ok' }));
+  const spawned = [];
+  const stopped = [];
+  try {
+    const dispose = apply({ on: noHost() }, {
+      workerUrl: 'http://127.0.0.1:37777',
+      spawnFn: (...args) => { spawned.push(args); return fakeChild(); },
+      stopWorkerFn: async (child) => { stopped.push(child.pid); return true; },
+    });
+    await nextTurn();
+    dispose();
+    await nextTurn();
+    assert.deepEqual(spawned, []);
+    assert.deepEqual(stopped, []);
+  } finally {
+    restore();
+  }
+});
+
+test('teardown stops the process tree of a worker this plugin spawned', async () => {
+  const restore = withFetch(refused);
+  const calls = [];
+  const child = fakeChild();
+  const killed = [];
+  try {
+    const dispose = apply({ on: noHost() }, {
+      workerUrl: 'http://127.0.0.1:37777',
+      workerBin: 'fake-worker-bin',
+      bootTimeoutMs: 0,
+      spawnFn: (cmd, args, options) => {
+        calls.push({ cmd, args, options });
+        return cmd === 'taskkill' ? fakeChild(9999) : child;
+      },
+      killFn: (pid, signal) => killed.push({ pid, signal }),
+      listenerPidFn: async () => null,
+    });
+    await nextTurn();
+    dispose();
+    await nextTurn();
+
+    assert.equal(calls[0].cmd, 'fake-worker-bin');
+    assert.deepEqual(calls[0].args, ['start']);
+    assert.equal(calls[0].options.detached, true);
+    assert.equal(child.unrefed, true);
+    if (process.platform === 'win32') {
+      assert.equal(calls[1].cmd, 'taskkill');
+      assert.deepEqual(calls[1].args, ['/PID', '4242', '/T', '/F']);
+    } else {
+      assert.deepEqual(killed, [{ pid: -4242, signal: 'SIGTERM' }]);
+    }
+  } finally {
+    restore();
+  }
+});
+
+test('teardown skips kill when the child exited and nothing answers on the port', async () => {
+  const restore = withFetch(refused);
+  const child = fakeChild();
+  const commands = [];
+  try {
+    const dispose = apply({ on: noHost() }, {
+      workerUrl: 'http://127.0.0.1:37777',
+      workerBin: 'fake-worker-bin',
+      bootTimeoutMs: 0,
+      spawnFn: (cmd, args) => { commands.push(cmd); return child; },
+      listenerPidFn: async () => null,
+    });
+    await nextTurn();
+    child.exitCode = 0;
+    dispose();
+    await nextTurn();
+    assert.deepEqual(commands, ['fake-worker-bin']);
+  } finally {
+    restore();
+  }
+});
+
+test('teardown before the spawn resolves still stops a late worker', async () => {
+  let releaseProbe;
+  const gate = new Promise((resolve) => { releaseProbe = resolve; });
+  const restore = withFetch(async () => { await gate; throw new Error('ECONNREFUSED'); });
+  const child = fakeChild(5151);
+  const stopped = [];
+  try {
+    const dispose = apply({ on: noHost() }, {
+      workerUrl: 'http://127.0.0.1:37777',
+      bootTimeoutMs: 0,
+      spawnFn: () => child,
+      stopWorkerFn: async (target) => { stopped.push(target.pid); return true; },
+    });
+    dispose();
+    releaseProbe();
+    await nextTurn();
+    await nextTurn();
+    assert.deepEqual(stopped, [5151]);
+  } finally {
+    restore();
+  }
+});
+
+test('teardown does not throw when stopping the worker fails', async () => {
+  const restore = withFetch(refused);
+  const child = fakeChild();
+  let attempts = 0;
+  try {
+    const dispose = apply({ on: noHost() }, {
+      workerUrl: 'http://127.0.0.1:37777',
+      bootTimeoutMs: 0,
+      spawnFn: () => child,
+      stopWorkerFn: async () => { attempts += 1; throw new Error('access denied'); },
+    });
+    await nextTurn();
+    assert.doesNotThrow(() => { dispose(); dispose(); });
+    await nextTurn();
+    assert.equal(attempts, 1);
+  } finally {
+    restore();
+  }
+});
+
+test('boot poll ends promptly once DSH has torn down', async () => {
+  const restore = withFetch(refused);
+  const child = fakeChild();
+  let aborted = false;
+  try {
+    const start = Date.now();
+    const result = await ensureWorkerDetailed('http://127.0.0.1:37777', 'fake-worker-bin', {
+      timeoutMs: 30000,
+      spawnFn: () => { aborted = true; return child; },
+      isAborted: () => aborted,
+    });
+    assert.equal(result.status, 'aborted');
+    assert.equal(result.child, child);
+    assert.ok(Date.now() - start < 400, 'boot poll kept waiting after teardown');
+  } finally {
+    restore();
+  }
+});
+
+test('stops the port owner when the spawned CLI daemonized and exited', async () => {
+  let probes = 0;
+  let portKilled = false;
+  const restore = withFetch(async () => {
+    probes += 1;
+    if (probes === 1 || portKilled) throw new Error('ECONNREFUSED');
+    return { ok: true, status: 200, text: async () => 'ok' };
+  });
+  const calls = [];
+  const killed = [];
+  const child = fakeChild();
+  try {
+    const dispose = apply({ on: noHost() }, {
+      workerUrl: 'http://127.0.0.1:37777',
+      workerBin: 'fake-worker-bin',
+      bootTimeoutMs: 700,
+      spawnFn: (cmd, args, options) => {
+        calls.push({ cmd, args, options });
+        if (cmd === 'taskkill') portKilled = true;
+        return cmd === 'taskkill' ? fakeChild(9999) : child;
+      },
+      killFn: (pid, signal) => killed.push({ pid, signal }),
+      listenerPidFn: async () => 7777,
+    });
+    await nextTurn();
+    child.exitCode = 0; // the CLI exited after launching the daemonized worker
+    dispose();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    if (process.platform === 'win32') {
+      const taskkill = calls.find((call) => call.cmd === 'taskkill');
+      assert.ok(taskkill, 'taskkill was not called');
+      assert.deepEqual(taskkill.args, ['/PID', '7777', '/T', '/F']);
+    } else {
+      assert.deepEqual(killed, [{ pid: 7777, signal: 'SIGTERM' }]);
+    }
+  } finally {
+    restore();
   }
 });

@@ -1,3 +1,4 @@
+// Modified by the claude-mem-marian fork: guard against duplicate progress reviews in the My Work payload. Upstream attribution is retained.
 import { afterEach, describe, expect, it } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { gunzipSync } from 'node:zlib';
@@ -94,6 +95,24 @@ describe('hosted setup extraction', () => {
     // Cloud's priority is also a My Focus suggestion, and the owner-goals item names its id.
     expect(view.focusAreas).toEqual([expect.objectContaining({ name: 'Build everything', status: 'suggested', source: 'owner-goals', decidedBy: 'system', priorityRank: 1 })]);
     expect(view.goals.areas[0].focusAreaId).toBe(view.focusAreas[0].focusAreaId);
+  });
+
+  it('omits the duplicate progress-review map while preserving ledger reviews', async () => {
+    const { run, databasePath, dir } = fixture();
+    await run.run(prompts, true, AUTH);
+    const ledgerDir = join(dir, 'work-view');
+    const ledger = readLedger(ledgerDir);
+    const groupId = Object.keys(ledger.groups.groups)[0];
+    mkdirSync(join(ledgerDir, 'progress'), { recursive: true });
+    writeFileSync(join(ledgerDir, 'progress', `${groupId}.json`), JSON.stringify({
+      groupId, state: 'in-progress', percent: 40, summary: 'The request is under way.',
+    }));
+    const source = new WorkStateSource({ databasePath, ledgerDir });
+    cleanup.push(() => source.close());
+    const view = source.read().agentView;
+    expect(view.story).toEqual({ story: ledger.story, groups: 1 });
+    expect(view.story).not.toHaveProperty('reviews');
+    expect(readLedger(ledgerDir).progress[groupId]).toMatchObject({ percent: 40, summary: 'The request is under way.' });
   });
 
   it('suggests no focus areas when My Focus already has areas it cannot match without a model, and says so', async () => {

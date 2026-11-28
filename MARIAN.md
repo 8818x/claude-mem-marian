@@ -16,6 +16,8 @@ The repository keeps `package.json` author credit as Alex Newman. 8818x maintain
 
 ## Unreleased
 
+- Keep the My Work event stream alive when a snapshot is several megabytes: coalesce superseded snapshots for backlogged clients, send the newest snapshot after drain, and reconnect a client that stays behind for 30 seconds. Isolated regression coverage lives in `tests/worker/http/routes/work-view-sse-backlog.test.ts`.
+- Stop duplicating the full progress-review map in the My Work story payload; each request already carries its own review. Regression coverage lives in `tests/work-view/hosted-intent.test.ts`.
 - Fix the automatic refresh dying when a review cannot be brought under its text budgets: reviews still oversized after the retry stay due for the next refresh instead of failing the whole run, and the review ask now states the summary (280) and narrative (1200) budgets. Regression test reproduces the stuck-review path (`tests/work-view/auto-refresh.test.ts`).
 - Fix the shared Catppuccin stylesheet losing every non-Mocha switch: the later bare `:root` Mocha rule out-ranked the equal-specificity per-theme selectors. Light themes now carry `:root[data-theme=…]`; regression test guards the ordering (`tests/viewer/theme-tokens.test.ts`). Verified live in a headless browser: all four flavors change and persist across reloads.
 - Brand My Work and Classic Viewer as "claude-mem" with a small "Maria-n edition" subtitle; the brand links to this fork's GitHub repository. Verified live on both served pages.

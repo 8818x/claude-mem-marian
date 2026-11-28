@@ -1,3 +1,4 @@
+// Modified by the claude-mem-marian fork: resilient My Work SSE backpressure. Upstream attribution is retained.
 import type express from 'express';
 import type { Request, Response, NextFunction } from 'express';
 import { createHash, randomBytes } from 'node:crypto';
@@ -72,6 +73,10 @@ export function isReportedReadyForCheck(request: { lifecycle?: RecordedLifecycle
   return lifecycle.complete === true || READY_FOR_CHECK_LIFECYCLE_STATUSES.includes(status);
 }
 
+/** More than a whole snapshot still unsent means the client is reading slower than the feed writes. */
+const CLIENT_BACKLOG_BYTES = 8 * 1024 * 1024;
+/** How long a feed client may stay behind before its stream is ended so EventSource can reopen it fresh. */
+const CLIENT_BACKLOG_GIVE_UP_MS = 30_000;
 /** Recorded files plus the text kinds an agent attaches as a deliverable, served so a browser shows them rather than downloads them. */
 const DELIVERABLE_CONTENT_TYPES: Readonly<Record<string, string>> = {
   ...FILE_CONTENT_TYPES,
@@ -385,6 +390,12 @@ export class WorkViewRoutes extends BaseRouteHandler {
   private source: WorkStateSource;
   private reviews: LocalReviewStore;
   private clients = new Set<Response>();
+  /** Clients holding more than a whole snapshot unsent, and when they fell behind. */
+  private backlog = new Map<Response, number>();
+  /** Clients that missed a snapshot while behind, so the one sent when they catch up is the newest. */
+  private skippedWhileBehind = new Set<Response>();
+  /** The newest snapshot sent to client feeds, so a client that caught up can be given what it missed. */
+  private lastSnapshot: WorkViewSnapshot | null = null;
   private poll: ReturnType<typeof setInterval> | null = null;
   private heartbeat: ReturnType<typeof setInterval> | null = null;
   private signature = '';
@@ -1119,8 +1130,11 @@ export class WorkViewRoutes extends BaseRouteHandler {
     res.write('retry: 1000\n\n');
     this.clients.add(res);
     const socket = res.socket;
+    const onDrain = () => this.onDrain(res);
     const cleanup = () => {
       this.clients.delete(res);
+      this.forgetBacklog(res);
+      res.off('drain', onDrain);
       req.off('close', cleanup);
       res.off('close', cleanup);
       socket?.off('close', cleanup);
@@ -1129,18 +1143,27 @@ export class WorkViewRoutes extends BaseRouteHandler {
     req.on('close', cleanup);
     res.on('close', cleanup);
     socket?.on('close', cleanup);
+    res.on('drain', onDrain);
     res.on('error', () => { cleanup(); res.destroy(); });
-    this.send(res, 'work-view', this.snapshot());
-    const scan: SetupScanState | undefined = this.setupScan?.state();
-    if (scan && scan.phase !== 'idle') this.send(res, 'setup-scan', scan);
-    // A reconnecting setup page may have missed checkout being paid or an import finishing: send where setup stands.
-    // A setup state that cannot be read is logged and leaves the work feed running.
-    try {
-      const setupState = readSetupState(this.setupStatePath);
-      if (setupState.status === 'pending') this.send(res, 'setup-state', this.setupStateView(setupState));
-    } catch (error) {
-      logger.error('HTTP', 'Setup state could not be read for a new event stream', {}, error as Error);
-    }
+    const initial = this.snapshot();
+    this.lastSnapshot = initial;
+    this.send(res, 'work-view', initial);
+    // These describe where setup stands, and follow the first snapshot. They are deferred so a
+    // multi-megabyte snapshot is never raced by a second write in the same tick: the loop gets to
+    // flush first, and a setup page still learns where setup stands a moment later.
+    setImmediate(() => {
+      if (res.destroyed || res.writableEnded) return;
+      const scan: SetupScanState | undefined = this.setupScan?.state();
+      if (scan && scan.phase !== 'idle') this.send(res, 'setup-scan', scan);
+      // A reconnecting setup page may have missed checkout being paid or an import finishing: send where setup stands.
+      // A setup state that cannot be read is logged and leaves the work feed running.
+      try {
+        const setupState = readSetupState(this.setupStatePath);
+        if (setupState.status === 'pending') this.send(res, 'setup-state', this.setupStateView(setupState));
+      } catch (error) {
+        logger.error('HTTP', 'Setup state could not be read for a new event stream', {}, error as Error);
+      }
+    });
     if (!this.poll) this.poll = setInterval(() => this.publish(), this.pollIntervalMs);
     if (!this.heartbeat) this.heartbeat = setInterval(() => {
       const snapshot = this.snapshot();
@@ -1149,12 +1172,53 @@ export class WorkViewRoutes extends BaseRouteHandler {
     this.poll?.unref(); this.heartbeat?.unref();
   };
 
+  private onDrain(res: Response): void {
+    if (!this.backlog.delete(res)) return;
+    const missed = this.skippedWhileBehind.delete(res);
+    if (res.destroyed || res.writableEnded) return;
+    // Caught up: hand over a snapshot only if one was actually held back while behind.
+    // A snapshot write alone leaves the socket over its high-water mark, so re-sending
+    // on every drain would feed this loop forever.
+    if (missed && this.lastSnapshot) this.send(res, 'work-view', this.lastSnapshot);
+  }
+
+  /**
+   * A live feed must never be torn down for being large. One work-view snapshot can
+   * legitimately exceed several megabytes (every request and every agent), so treating
+   * buffered bytes as "this client is dead" destroyed the feed on the very next write:
+   * the client saw one snapshot, lost the stream, and EventSource reopened it a second
+   * later, forever. Buffered bytes only mean the client is reading slower than the feed
+   * writes. Nothing is written to a client that is more than a snapshot behind, because
+   * a newer snapshot supersedes the one still queued; a client still behind after the
+   * deadline has its transport closed so a non-reading peer cannot delay reconnecting.
+   */
   private send(res: Response, event: string, value: unknown): void {
-    if (res.destroyed || res.writableEnded || res.writableLength > 4 * 1024 * 1024) {
-      this.clients.delete(res); res.destroy(); return;
+    if (res.destroyed || res.writableEnded) {
+      this.clients.delete(res); this.forgetBacklog(res); return;
+    }
+    const behindSince = this.backlog.get(res);
+    if (behindSince !== undefined) {
+      if (Date.now() - behindSince > CLIENT_BACKLOG_GIVE_UP_MS) {
+        // Still behind after the deadline: close the transport so EventSource reopens a fresh
+        // stream even when a non-reading peer still has megabytes queued.
+        this.clients.delete(res); this.forgetBacklog(res);
+        if (!this.clients.size) this.stopTimers();
+        try { res.end(); } finally { res.destroy(); }
+        return;
+      }
+      // The newest snapshot supersedes this one, so writing it now only grows the backlog.
+      if (event === 'work-view') { this.skippedWhileBehind.add(res); return; }
+    } else if (res.writableLength > CLIENT_BACKLOG_BYTES) {
+      this.backlog.set(res, Date.now());
+      if (event === 'work-view') { this.skippedWhileBehind.add(res); return; }
     }
     try { res.write(`event: ${event}\ndata: ${JSON.stringify(value)}\n\n`); }
-    catch { this.clients.delete(res); res.destroy(); }
+    catch { this.clients.delete(res); this.forgetBacklog(res); res.destroy(); }
+  }
+
+  private forgetBacklog(res: Response): void {
+    this.backlog.delete(res);
+    this.skippedWhileBehind.delete(res);
   }
 
   private publish(snapshot = this.snapshot()): void {
@@ -1162,6 +1226,7 @@ export class WorkViewRoutes extends BaseRouteHandler {
     const signature = JSON.stringify([snapshot.revision, snapshot.source.connected, snapshot.source.error, snapshot.setup]);
     if (signature === this.signature) return;
     this.signature = signature;
+    this.lastSnapshot = snapshot;
     for (const client of this.clients) this.send(client, 'work-view', snapshot);
   }
 
@@ -1181,6 +1246,9 @@ export class WorkViewRoutes extends BaseRouteHandler {
     this.stopTimers();
     for (const client of this.clients) client.end();
     this.clients.clear();
+    this.backlog.clear();
+    this.skippedWhileBehind.clear();
+    this.lastSnapshot = null;
     this.source.close();
     this.reviews.close();
     this.humanCopy?.close();

@@ -1,3 +1,4 @@
+// Modified by the claude-mem-marian fork: omit duplicate progress reviews from the My Work payload. Upstream attribution is retained.
 // Bun's native SQLite reader; source data is never opened for writing.
 import { Database as DatabaseSync } from 'bun:sqlite';
 import { readFileSync, statSync } from 'node:fs';
@@ -215,7 +216,9 @@ export class WorkStateSource {
       teamMode: process.env.WORK_STATE_TEAM_MODE === '1',
       // Progress reviews and the build story come from the request-progress
       // skill; they are assessments, separate from recorded lifecycle.
-      story: this.ledger ? { reviews: Object.values(this.ledger.progress), story: this.ledger.story, groups: Object.keys(this.ledger.groups.groups).length } : null,
+      // Each request already carries its own review under `progress`, so the whole review map is
+      // not repeated here: it doubled the feed (0.6 MB with 99 requests) for a field no screen reads.
+      story: this.ledger ? { story: this.ledger.story, groups: Object.keys(this.ledger.groups.groups).length } : null,
       // The automatic refresh's last run (refresh.json): running, ok, failed or waiting-for-agent.
       refresh: this.ledger?.refresh ?? null,
       // Age labels change with the clock without declaring a task or session

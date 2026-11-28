@@ -1,7 +1,12 @@
 ---
 name: mem-search
-description: Smart search (default). Search claude-mem's persistent cross-session memory database in three steps: search, timeline, then selected get_observations. Use when user asks "did we already solve this?", "how did we do X last time?", or needs work from previous sessions.
+description: >-
+  Smart search (default). Search claude-mem's persistent cross-session memory database in three steps:
+  search, timeline, then selected get_observations. Use when user asks "did we already solve this?",
+  "how did we do X last time?", or needs work from previous sessions.
 ---
+
+<!-- Modified by the claude-mem-marian fork: YAML-safe description folding. Upstream attribution is retained. -->
 
 # Smart Search (Default)
 
